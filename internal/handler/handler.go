@@ -252,11 +252,7 @@ func (h *AppHandler) UpdatesEndpoint(w http.ResponseWriter, req *http.Request) {
 
 	err = h.storage.SaveBatch(req.Context(), parsedMetrics)
 	if err != nil {
-		if errors.Is(err, model.ErrDeltaIsNil) ||
-			errors.Is(err, model.ErrEmptyMetricsID) ||
-			errors.Is(err, model.ErrUnknownMetricsType) ||
-			errors.Is(err, model.ErrValueIsNil) ||
-			errors.Is(err, model.ErrDeltaAndValuePresent) {
+		if model.IsValidationError(err) {
 			WriteError(w, err, http.StatusBadRequest)
 			return
 		}
