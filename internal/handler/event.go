@@ -14,6 +14,10 @@ func createEvent(req *http.Request, metricNames ...string) *audit.Event {
 		ip = req.RemoteAddr // No port in the address, use it as is.
 	}
 
+	return newEvent(ip, metricNames)
+}
+
+func newEvent(ip string, metricNames []string) *audit.Event {
 	return &audit.Event{
 		TS:      time.Now().Unix(),
 		Metrics: metricNames,

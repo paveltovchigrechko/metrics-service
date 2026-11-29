@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -22,8 +23,11 @@ import (
 	"github.com/paveltovchigrechko/metrics-service/internal/audit"
 	"github.com/paveltovchigrechko/metrics-service/internal/config"
 	"github.com/paveltovchigrechko/metrics-service/internal/config/db"
+	"github.com/paveltovchigrechko/metrics-service/internal/grpcserver"
 	"github.com/paveltovchigrechko/metrics-service/internal/handler"
+	pb "github.com/paveltovchigrechko/metrics-service/internal/proto"
 	"github.com/paveltovchigrechko/metrics-service/internal/repository"
+	"google.golang.org/grpc"
 )
 
 const (
@@ -52,6 +56,8 @@ type Server struct {
 	fileStorage *repository.FileStorage
 	closer      io.Closer // This is for closing database
 	auditCloser io.Closer // Flushes queued audit events; nil if audit is disabled.
+
+	grpcInterceptors []grpc.UnaryServerInterceptor
 }
 
 // New creates a Server from the config. The storage is chosen by the first
@@ -168,6 +174,18 @@ func (s *Server) Run() error {
 // serve runs the HTTP server and the periodic file saver until ctx is
 // cancelled or the listener stops. On the way out it saves file storage.
 func (s *Server) serve(ctx context.Context) error {
+	// Listen before starting anything, so a busy gRPC port fails early.
+	var grpcSrv *grpc.Server
+	var grpcListener net.Listener
+	if s.cfg.GRPCAddress != "" {
+		var err error
+		grpcListener, err = net.Listen("tcp", s.cfg.GRPCAddress)
+		if err != nil {
+			return fmt.Errorf("listen gRPC: %w", err)
+		}
+		grpcSrv = s.newGRPCServer()
+	}
+
 	loopCtx, stopLoop := context.WithCancel(ctx)
 	defer stopLoop()
 
@@ -187,20 +205,36 @@ func (s *Server) serve(ctx context.Context) error {
 		IdleTimeout:       idleTimeout,
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		errCh <- srv.ListenAndServe()
 	}()
+	if grpcSrv != nil {
+		go func() {
+			errCh <- grpcSrv.Serve(grpcListener)
+		}()
+	}
 
+	// Wait for a signal or for one of the servers to fail.
 	var runErr error
 	select {
-	case err := <-errCh:
-		runErr = err
+	case runErr = <-errCh:
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		runErr = srv.Shutdown(shutdownCtx)
-		cancel()
 	}
+
+	// Stop both servers at the same time, so each gets the full timeout and
+	// every in-flight request is saved before the final write below.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	grpcStopped := make(chan struct{})
+	go func() {
+		defer close(grpcStopped)
+		stopGRPC(shutdownCtx, grpcSrv)
+	}()
+	if err := srv.Shutdown(shutdownCtx); runErr == nil {
+		runErr = err
+	}
+	<-grpcStopped
+	cancel()
 
 	// The periodic saver and the final write must not share the file.
 	stopLoop()
@@ -217,6 +251,37 @@ func (s *Server) serve(ctx context.Context) error {
 	}
 
 	return runErr
+}
+
+func (s *Server) UseGRPCInterceptors(interceptors ...grpc.UnaryServerInterceptor) {
+	s.grpcInterceptors = append(s.grpcInterceptors, interceptors...)
+}
+
+// newGRPCServer creates the gRPC server with the Metrics service registered.
+func (s *Server) newGRPCServer() *grpc.Server {
+	srv := grpc.NewServer(grpc.ChainUnaryInterceptor(s.grpcInterceptors...))
+	pb.RegisterMetricsServer(srv, grpcserver.New(s.handler))
+
+	return srv
+}
+
+func stopGRPC(ctx context.Context, srv *grpc.Server) {
+	if srv == nil {
+		return
+	}
+
+	done := make(chan struct{})
+	go func() {
+		srv.GracefulStop()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		srv.Stop()
+		<-done
+	}
 }
 
 // StopAudit waits until all queued audit events are delivered and stops the
