@@ -22,8 +22,10 @@ import (
 	"github.com/paveltovchigrechko/metrics-service/internal/encryption"
 	"github.com/paveltovchigrechko/metrics-service/internal/hashing"
 	"github.com/paveltovchigrechko/metrics-service/internal/model"
+	pb "github.com/paveltovchigrechko/metrics-service/internal/proto"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/mem"
+	"google.golang.org/grpc"
 )
 
 const (
@@ -41,7 +43,13 @@ type Agent struct {
 	client    *resty.Client
 	cfg       *config.AgentConfig
 	publicKey *rsa.PublicKey // nil when encryption is disabled
-	mu        sync.Mutex
+
+	// gRPC transport, set only if cfg.GRPCAddress is not empty.
+	grpcConn    *grpc.ClientConn
+	grpcClient  pb.MetricsClient
+	grpcTimeout time.Duration
+
+	mu sync.Mutex
 
 	// Runtime metrics
 	Alloc         uint64
@@ -83,6 +91,8 @@ type Agent struct {
 
 // NewAgent creates an agent for cfg. If cfg.CryptoKey is set, it loads the
 // public key from that file and encrypts every request sent to the server.
+// If cfg.GRPCAddress is set, the agent sends metrics over gRPC instead of HTTP;
+// then call Close after Run returns.
 func NewAgent(cfg *config.AgentConfig) (*Agent, error) {
 	var publicKey *rsa.PublicKey
 	if cfg.CryptoKey != "" {
@@ -94,6 +104,19 @@ func NewAgent(cfg *config.AgentConfig) (*Agent, error) {
 	}
 
 	m := new(runtime.MemStats)
+
+	var (
+		grpcConn   *grpc.ClientConn
+		grpcClient pb.MetricsClient
+	)
+	if cfg.GRPCAddress != "" {
+		var err error
+		grpcConn, err = newGRPCClient(cfg)
+		if err != nil {
+			return nil, err
+		}
+		grpcClient = pb.NewMetricsClient(grpcConn)
+	}
 
 	c := resty.New().
 		SetTimeout(reqTimeout).
@@ -109,11 +132,16 @@ func NewAgent(cfg *config.AgentConfig) (*Agent, error) {
 		client:      c,
 		cfg:         cfg,
 		publicKey:   publicKey,
+		grpcConn:    grpcConn,
+		grpcClient:  grpcClient,
+		grpcTimeout: grpcCallTimeout,
 		PollCount:   0,
 		RandomValue: calcNewRandomValue(),
 	}, nil
 }
 
+// Run collects and reports metrics until ctx is cancelled. A batch that is
+// already queued or being sent is still delivered before Run returns.
 func (a *Agent) Run(ctx context.Context) {
 	metricsChan := make(chan []model.Metrics, a.cfg.RateLimit)
 
@@ -124,7 +152,7 @@ func (a *Agent) Run(ctx context.Context) {
 		go func() {
 			defer wg.Done()
 			for metrics := range metricsChan {
-				if err := a.sendMetricsJSON(metrics, true); err != nil {
+				if err := a.send(metrics); err != nil {
 					log.Printf("failed to send metrics: %v", err)
 				}
 			}
@@ -494,7 +522,7 @@ func (a *Agent) buildMetrics() []model.Metrics {
 
 func (a *Agent) hostIP() (string, error) {
 	for _, network := range []string{"udp4", "udp"} {
-		conn, err := net.Dial(network, a.cfg.ServerAddress)
+		conn, err := net.Dial(network, a.targetAddr())
 		if err != nil {
 			continue
 		}

@@ -36,4 +36,8 @@ func main() {
 		log.Fatal(err)
 	}
 	agent.Run(ctx)
+
+	if err := agent.Close(); err != nil {
+		log.Printf("close agent: %v", err)
+	}
 }
