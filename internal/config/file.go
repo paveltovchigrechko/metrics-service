@@ -24,6 +24,7 @@ type fileAgentConfig struct {
 	Key            *string `json:"key"`
 	RateLimit      *int    `json:"rate_limit"`
 	CryptoKey      *string `json:"crypto_key"`
+	GRPCAddress    *string `json:"grpc_address"`
 }
 
 // fileServerConfig is the server JSON file. Values are Pointers to distinct from an explicit zero value.
@@ -38,6 +39,7 @@ type fileServerConfig struct {
 	AuditURL      *string `json:"audit_url"`
 	CryptoKey     *string `json:"crypto_key"`
 	TrustedSubnet *string `json:"trusted_subnet"`
+	GRPCAddress   *string `json:"grpc_address"`
 }
 
 // configFilePath returns the JSON file path. CONFIG env variable overrides -c/-config.
@@ -123,6 +125,10 @@ func applyAgentFileConfig(cfg *AgentConfig, file *fileAgentConfig, explicit map[
 		cfg.CryptoKey = strings.TrimSpace(*file.CryptoKey)
 	}
 
+	if file.GRPCAddress != nil && !explicit[grpcAddressFlag] {
+		cfg.GRPCAddress = strings.TrimSpace(*file.GRPCAddress)
+	}
+
 	return nil
 }
 
@@ -172,6 +178,10 @@ func applyServerFileConfig(cfg *ServerConfig, file *fileServerConfig, explicit m
 
 	if file.TrustedSubnet != nil && !explicit[trustedSubnetFlag] {
 		cfg.TrustedSubnet = strings.TrimSpace(*file.TrustedSubnet)
+	}
+
+	if file.GRPCAddress != nil && !explicit[grpcAddressFlag] {
+		cfg.GRPCAddress = strings.TrimSpace(*file.GRPCAddress)
 	}
 
 	return nil

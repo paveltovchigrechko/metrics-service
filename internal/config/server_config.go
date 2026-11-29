@@ -48,6 +48,7 @@ type ServerConfig struct {
 	AuditURL        string // URL to send audit logs.
 	CryptoKey       string // Path to the PEM file with the private key to decrypt agent requests.
 	TrustedSubnet   string // Classless Inter-Domain Routing (CIDR) of agent addresses allowed to send metrics. Empty means no restriction.
+	GRPCAddress     string // Address to serve gRPC on. Empty disables the gRPC server.
 }
 
 // envServerCongig stores the environment variables. All fields are pointers to distinguish if a value was set.
@@ -62,6 +63,7 @@ type envServerConfig struct {
 	AuditURL        *string `env:"AUDIT_URL"`
 	CryptoKey       *string `env:"CRYPTO_KEY"`
 	TrustedSubnet   *string `env:"TRUSTED_SUBNET"`
+	GRPCAddress     *string `env:"GRPC_ADDRESS"`
 	Config          *string `env:"CONFIG"`
 }
 
@@ -156,6 +158,11 @@ func mergeServerConfigs(envCfg *envServerConfig, flagCfg *ServerConfig) *ServerC
 		flagCfg.TrustedSubnet = strings.TrimSpace(*envCfg.TrustedSubnet)
 	}
 
+	// Set gRPC address
+	if envCfg.GRPCAddress != nil {
+		flagCfg.GRPCAddress = strings.TrimSpace(*envCfg.GRPCAddress)
+	}
+
 	return flagCfg
 }
 
@@ -175,6 +182,7 @@ func createServerFlagConfig(args []string) (cfg *ServerConfig, explicit map[stri
 	auditURL := fs.String(auditURLFlag, "", "URL to send audit logs")
 	cryptoKey := fs.String(cryptoKeyFlag, "", "Path to the PEM file with the private key to decrypt agent requests")
 	trustedSubnet := fs.String(trustedSubnetFlag, "", "CIDR of trusted agent addresses (X-Real-IP); empty allows all")
+	grpcAddress := fs.String(grpcAddressFlag, "", "Address to serve gRPC on; empty disables the gRPC server")
 	configPathFlag := fs.String(configFlagShort, "", "Path to the JSON configuration file")
 	fs.StringVar(configPathFlag, configFlagLong, "", "Path to the JSON configuration file")
 
@@ -200,6 +208,7 @@ func createServerFlagConfig(args []string) (cfg *ServerConfig, explicit map[stri
 		AuditURL:        strings.TrimSpace(*auditURL),
 		CryptoKey:       strings.TrimSpace(*cryptoKey),
 		TrustedSubnet:   strings.TrimSpace(*trustedSubnet),
+		GRPCAddress:     strings.TrimSpace(*grpcAddress),
 	}
 
 	return cfg, explicit, strings.TrimSpace(*configPathFlag), nil
