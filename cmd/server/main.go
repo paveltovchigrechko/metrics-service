@@ -11,6 +11,7 @@ import (
 	"github.com/paveltovchigrechko/metrics-service/internal/buildinfo"
 	"github.com/paveltovchigrechko/metrics-service/internal/config"
 	"github.com/paveltovchigrechko/metrics-service/internal/encryption"
+	"github.com/paveltovchigrechko/metrics-service/internal/grpcserver"
 	"github.com/paveltovchigrechko/metrics-service/internal/logger"
 	"github.com/paveltovchigrechko/metrics-service/internal/middleware"
 	"github.com/paveltovchigrechko/metrics-service/internal/server"
@@ -89,6 +90,15 @@ func run() error {
 	}
 	defer serv.StopDB()
 	defer serv.StopAudit() // Runs before StopDB: flush audit events after the server stopped.
+
+	// The HTTP middleware above does not see gRPC calls, so check them here.
+	if cfg.GRPCAddress != "" && cfg.TrustedSubnet != "" {
+		subnetInterceptor, err := grpcserver.TrustedSubnetInterceptor(cfg.TrustedSubnet)
+		if err != nil {
+			return err
+		}
+		serv.UseGRPCInterceptors(subnetInterceptor)
+	}
 
 	err = serv.Run()
 	if err != nil {
