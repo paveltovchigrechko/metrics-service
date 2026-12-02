@@ -14,31 +14,18 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-// grpcCallTimeout limits one UpdateMetrics call, including its retries.
+// grpcCallTimeout limits one UpdateMetrics call.
+//
+// UpdateMetrics is not retried automatically. A call that fails with
+// UNAVAILABLE may have been applied on the server already, when the connection
+// dropped before the response arrived. Counters are sums, so a retry would
+// count the same delta twice. The server has no deduplication to prevent that.
 const grpcCallTimeout = 15 * time.Second
-
-// grpcServiceConfig makes gRPC retry a call that failed with UNAVAILABLE (the
-// server is down or restarting): up to 4 attempts, with a delay that grows
-// from 1 to 5 seconds. It matches the retries of the HTTP client. Errors the
-// server answered with, such as PERMISSION_DENIED, are not retried.
-const grpcServiceConfig = `{
-	"methodConfig": [{
-		"name": [{"service": "metrics.Metrics"}],
-		"retryPolicy": {
-			"maxAttempts": 4,
-			"initialBackoff": "1s",
-			"maxBackoff": "5s",
-			"backoffMultiplier": 2,
-			"retryableStatusCodes": ["UNAVAILABLE"]
-		}
-	}]
-}`
 
 var errGRPCUnsupportedOption = errors.New("is not supported with gRPC: the metrics are not encrypted or signed on this transport")
 
 // newGRPCClient connects to cfg.GRPCAddress. The connection is established
-// lazily, so an unreachable server is not an error here: the calls fail and
-// are retried instead.
+// lazily, so an unreachable server is not an error here: the calls fail.
 //
 // The gRPC transport sends plain protobuf. Rather than silently dropping a
 // requested protection, it refuses a config with a body encryption key or an
@@ -53,7 +40,6 @@ func newGRPCClient(cfg *config.AgentConfig) (*grpc.ClientConn, error) {
 
 	conn, err := grpc.NewClient(cfg.GRPCAddress,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultServiceConfig(grpcServiceConfig),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create gRPC client for %s: %w", cfg.GRPCAddress, err)

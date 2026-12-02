@@ -575,8 +575,6 @@ func (a *Agent) hostIP() (string, error) {
 	return "", errNoHostIP
 }
 
-// connectionIP opens a TCP connection to addr and returns its local IP. The
-// connection carries no data and is closed at once.
 func connectionIP(addr string) (string, bool) {
 	dialer := net.Dialer{Timeout: hostIPProbeTimeout}
 	conn, err := dialer.Dial("tcp", addr)
@@ -593,10 +591,6 @@ func connectionIP(addr string) (string, bool) {
 	return tcpAddr.IP.String(), true
 }
 
-// setRealIPHeader puts the host address into the X-Real-IP header. It is a
-// pre-request hook of the HTTP client, which runs before every attempt, so a
-// retry sends the address of the connection it is about to use and not one
-// found before the server came back.
 func (a *Agent) setRealIPHeader(_ *resty.Client, r *http.Request) error {
 	ip, err := a.hostIP()
 	if err != nil {

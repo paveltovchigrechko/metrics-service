@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,7 +196,25 @@ func TestSendMetricsGRPC_UnreachableServer(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "gRPC UpdateMetrics")
-	assert.Less(t, time.Since(start), 3*time.Second, "the call timeout must bound the retries")
+	assert.Less(t, time.Since(start), 3*time.Second, "the call must fail fast and not be retried")
+}
+
+// TestSendMetricsGRPC_UnavailableIsNotRetried: UNAVAILABLE can mean the server
+// applied the batch and the response was lost, so the agent must send it once.
+func TestSendMetricsGRPC_UnavailableIsNotRetried(t *testing.T) {
+	var calls atomic.Int32
+	failing := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+		calls.Add(1)
+		return nil, status.Error(codes.Unavailable, "connection dropped")
+	}
+	addr, _ := startFakeGRPCServer(t, failing)
+	a := newTestGRPCAgent(t, addr)
+
+	err := a.send(testMetrics(t))
+
+	require.Error(t, err)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.Equal(t, int32(1), calls.Load(), "a counter delta must not be sent twice")
 }
 
 func TestNewAgent_GRPC(t *testing.T) {
