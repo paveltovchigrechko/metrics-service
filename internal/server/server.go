@@ -34,6 +34,8 @@ const (
 	auditQueueSize  = 1024
 	shutdownTimeout = 5 * time.Second
 
+	forceStopTimeout = time.Second
+
 	readHeaderTimeout = 5 * time.Second
 	idleTimeout       = 120 * time.Second
 )
@@ -58,6 +60,9 @@ type Server struct {
 	auditCloser io.Closer // Flushes queued audit events; nil if audit is disabled.
 
 	grpcInterceptors []grpc.UnaryServerInterceptor
+
+	shutdownTimeout  time.Duration
+	forceStopTimeout time.Duration
 }
 
 // New creates a Server from the config. The storage is chosen by the first
@@ -73,8 +78,11 @@ type Server struct {
 // event there asynchronously.
 //
 // The middlewares wrap every route, in the order given. New returns an error
-// if the database, the storage file or the audit file cannot be opened.
 func New(c *config.ServerConfig, middlewares ...func(http.Handler) http.Handler) (*Server, error) {
+	if err := checkGRPCPolicy(c); err != nil {
+		return nil, err
+	}
+
 	mode := defineMode(c)
 
 	// Set up storage
@@ -145,6 +153,9 @@ func New(c *config.ServerConfig, middlewares ...func(http.Handler) http.Handler)
 		fileStorage: fs,
 		closer:      closer,
 		auditCloser: auditCloser,
+
+		shutdownTimeout:  shutdownTimeout,
+		forceStopTimeout: forceStopTimeout,
 	}
 
 	s.useMiddlewares(middlewares...) // Set middlewares before setting handlers
@@ -224,17 +235,21 @@ func (s *Server) serve(ctx context.Context) error {
 
 	// Stop both servers at the same time, so each gets the full timeout and
 	// every in-flight request is saved before the final write below.
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
+	var grpcErr error
 	grpcStopped := make(chan struct{})
 	go func() {
 		defer close(grpcStopped)
-		stopGRPC(shutdownCtx, grpcSrv)
+		grpcErr = stopGRPC(shutdownCtx, grpcSrv, s.forceStopTimeout)
 	}()
 	if err := srv.Shutdown(shutdownCtx); runErr == nil {
 		runErr = err
 	}
 	<-grpcStopped
 	cancel()
+	if grpcErr != nil {
+		runErr = errors.Join(runErr, grpcErr)
+	}
 
 	// The periodic saver and the final write must not share the file.
 	stopLoop()
@@ -257,6 +272,22 @@ func (s *Server) UseGRPCInterceptors(interceptors ...grpc.UnaryServerInterceptor
 	s.grpcInterceptors = append(s.grpcInterceptors, interceptors...)
 }
 
+var errGRPCUnsupportedOption = errors.New("is not supported together with the gRPC server: it would accept metrics without the signature or encryption the HTTP API requires")
+
+func checkGRPCPolicy(c *config.ServerConfig) error {
+	if c.GRPCAddress == "" {
+		return nil
+	}
+	if c.Key != "" {
+		return fmt.Errorf("signing key (-k, KEY) %w", errGRPCUnsupportedOption)
+	}
+	if c.CryptoKey != "" {
+		return fmt.Errorf("crypto key (-crypto-key, CRYPTO_KEY) %w", errGRPCUnsupportedOption)
+	}
+
+	return nil
+}
+
 // newGRPCServer creates the gRPC server with the Metrics service registered.
 func (s *Server) newGRPCServer() *grpc.Server {
 	srv := grpc.NewServer(grpc.ChainUnaryInterceptor(s.grpcInterceptors...))
@@ -265,22 +296,41 @@ func (s *Server) newGRPCServer() *grpc.Server {
 	return srv
 }
 
-func stopGRPC(ctx context.Context, srv *grpc.Server) {
+var errGRPCForceStopTimeout = errors.New("forced stop of the gRPC server did not finish in time")
+
+func stopGRPC(ctx context.Context, srv *grpc.Server, forceTimeout time.Duration) error {
 	if srv == nil {
-		return
+		return nil
 	}
 
-	done := make(chan struct{})
+	graceful := make(chan struct{})
 	go func() {
 		srv.GracefulStop()
-		close(done)
+		close(graceful)
 	}()
 
 	select {
-	case <-done:
+	case <-graceful:
+		return nil
 	case <-ctx.Done():
+	}
+
+	timeoutErr := fmt.Errorf("stop gRPC server gracefully: %w", ctx.Err())
+
+	forced := make(chan struct{})
+	go func() {
 		srv.Stop()
-		<-done
+		close(forced)
+	}()
+
+	timer := time.NewTimer(forceTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-forced:
+		return timeoutErr
+	case <-timer.C:
+		return errors.Join(timeoutErr, errGRPCForceStopTimeout)
 	}
 }
 

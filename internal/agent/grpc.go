@@ -15,11 +15,6 @@ import (
 )
 
 // grpcCallTimeout limits one UpdateMetrics call.
-//
-// UpdateMetrics is not retried automatically. A call that fails with
-// UNAVAILABLE may have been applied on the server already, when the connection
-// dropped before the response arrived. Counters are sums, so a retry would
-// count the same delta twice. The server has no deduplication to prevent that.
 const grpcCallTimeout = 15 * time.Second
 
 var errGRPCUnsupportedOption = errors.New("is not supported with gRPC: the metrics are not encrypted or signed on this transport")
