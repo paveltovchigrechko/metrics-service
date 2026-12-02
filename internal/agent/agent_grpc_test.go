@@ -56,13 +56,21 @@ func startFakeGRPCServer(t *testing.T, interceptors ...grpc.UnaryServerIntercept
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	fake = &fakeMetricsServer{}
+
+	return listener.Addr().String(), serveFakeGRPC(t, listener, interceptors...)
+}
+
+// serveFakeGRPC serves a fakeMetricsServer on listener.
+func serveFakeGRPC(t *testing.T, listener net.Listener, interceptors ...grpc.UnaryServerInterceptor) *fakeMetricsServer {
+	t.Helper()
+
+	fake := &fakeMetricsServer{}
 	srv := grpc.NewServer(grpc.ChainUnaryInterceptor(interceptors...))
 	pb.RegisterMetricsServer(srv, fake)
 	go srv.Serve(listener)
 	t.Cleanup(srv.Stop)
 
-	return listener.Addr().String(), fake
+	return fake
 }
 
 func newTestGRPCAgent(t *testing.T, addr string, args ...string) *Agent {

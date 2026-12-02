@@ -18,7 +18,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// BatchUpdater saves a batch of metrics. 
+// BatchUpdater saves a batch of metrics.
 type BatchUpdater interface {
 	UpdateBatch(ctx context.Context, metrics []model.Metrics, clientIP string) error
 }

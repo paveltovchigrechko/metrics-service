@@ -13,6 +13,7 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"net/http"
 	"runtime"
 	"sync"
 	"time"
@@ -127,7 +128,7 @@ func NewAgent(cfg *config.AgentConfig) (*Agent, error) {
 			return err != nil
 		})
 
-	return &Agent{
+	a := &Agent{
 		m:           m,
 		client:      c,
 		cfg:         cfg,
@@ -137,7 +138,11 @@ func NewAgent(cfg *config.AgentConfig) (*Agent, error) {
 		grpcTimeout: grpcCallTimeout,
 		PollCount:   0,
 		RandomValue: calcNewRandomValue(),
-	}, nil
+	}
+	// The X-Real-IP header is set before every attempt of a request.
+	c.SetPreRequestHook(a.setRealIPHeader)
+
+	return a, nil
 }
 
 // Run collects and reports metrics until ctx is cancelled. A batch that is
@@ -520,9 +525,33 @@ func (a *Agent) buildMetrics() []model.Metrics {
 	return result
 }
 
+// hostIPProbeTimeout limits the TCP connection hostIP opens to the server.
+const hostIPProbeTimeout = 2 * time.Second
+
+// hostIP returns the address of this host that the server sees: the local
+// address of a TCP connection to the server.
+//
+// The connection is opened with the same dialer settings and the same name
+// resolution as the real request, so it takes the same route and the same
+// address family. A name like "localhost" resolves to both 127.0.0.1 and
+// ::1: when the server listens on ::1 only, the probe falls back to ::1 as the
+// request does, and the address is ::1. Asking the routing table with a UDP
+// "connection" does not work here, because it picks the first family without
+// trying the server.
+//
+// If the server cannot be reached right now, no connection can be observed.
+// hostIP then falls back to the address of the route to the server, or to the
+// first non-loopback interface address. The request fails in that case
+// anyway, and its retries ask again (see setRealIPHeader).
 func (a *Agent) hostIP() (string, error) {
+	target := a.targetAddr()
+
+	if ip, ok := connectionIP(target); ok {
+		return ip, nil
+	}
+
 	for _, network := range []string{"udp4", "udp"} {
-		conn, err := net.Dial(network, a.targetAddr())
+		conn, err := net.Dial(network, target)
 		if err != nil {
 			continue
 		}
@@ -546,17 +575,43 @@ func (a *Agent) hostIP() (string, error) {
 	return "", errNoHostIP
 }
 
-func (a *Agent) sendMetricsURL(metrics []*model.Metrics) error {
+// connectionIP opens a TCP connection to addr and returns its local IP. The
+// connection carries no data and is closed at once.
+func connectionIP(addr string) (string, bool) {
+	dialer := net.Dialer{Timeout: hostIPProbeTimeout}
+	conn, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		return "", false
+	}
+	defer conn.Close()
+
+	tcpAddr, ok := conn.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		return "", false
+	}
+
+	return tcpAddr.IP.String(), true
+}
+
+// setRealIPHeader puts the host address into the X-Real-IP header. It is a
+// pre-request hook of the HTTP client, which runs before every attempt, so a
+// retry sends the address of the connection it is about to use and not one
+// found before the server came back.
+func (a *Agent) setRealIPHeader(_ *resty.Client, r *http.Request) error {
 	ip, err := a.hostIP()
 	if err != nil {
 		return err
 	}
+	r.Header.Set(realIPHeader, ip)
 
+	return nil
+}
+
+func (a *Agent) sendMetricsURL(metrics []*model.Metrics) error {
 	for _, m := range metrics {
 		url := a.createURLFromMetric(m)
 		_, err := a.client.R().
 			SetHeader("Content-Type", textPlain).
-			SetHeader(realIPHeader, ip).
 			Post(url)
 		if err != nil {
 			return err
@@ -577,16 +632,10 @@ func (a *Agent) sendMetricsJSON(metrics []model.Metrics, gzipCompressed bool) er
 		return err
 	}
 
-	ip, err := a.hostIP()
-	if err != nil {
-		return err
-	}
-
 	payload := rawJSON
 
 	req := a.client.R().
-		SetHeader("Content-Type", applicationJSON).
-		SetHeader(realIPHeader, ip)
+		SetHeader("Content-Type", applicationJSON)
 
 	if gzipCompressed {
 		compressedBytes, err := gzipCompressJSON(rawJSON)
