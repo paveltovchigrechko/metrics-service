@@ -36,6 +36,8 @@ func clearConfigEnv(t *testing.T) {
 		"AUDIT_FILE",
 		"AUDIT_URL",
 		"CRYPTO_KEY",
+		"TRUSTED_SUBNET",
+		"GRPC_ADDRESS",
 		"CONFIG",
 	} {
 		t.Setenv(name, "")

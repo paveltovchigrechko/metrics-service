@@ -16,6 +16,7 @@ type AgentConfig struct {
 	Key            string
 	RateLimit      int
 	CryptoKey      string // Path to the PEM file with the server public key. Empty disables encryption.
+	GRPCAddress    string // Address of the server gRPC endpoint. If set, metrics are sent over gRPC instead of HTTP.
 }
 
 type envAgentConfig struct {
@@ -25,6 +26,7 @@ type envAgentConfig struct {
 	Key            *string `env:"KEY"`
 	RateLimit      *int    `env:"RATE_LIMIT"`
 	CryptoKey      *string `env:"CRYPTO_KEY"`
+	GRPCAddress    *string `env:"GRPC_ADDRESS"`
 	Config         *string `env:"CONFIG"`
 }
 
@@ -35,6 +37,7 @@ const (
 	keyFlag            = "k"
 	rateLimitFlag      = "l"
 	cryptoKeyFlag      = "crypto-key"
+	grpcAddressFlag    = "g"
 
 	defaultServerAddress  = "localhost:8080"
 	defaultReportInterval = 10
@@ -115,6 +118,11 @@ func mergeAgentConfigs(envCfg *envAgentConfig, flagCfg *AgentConfig) *AgentConfi
 		flagCfg.CryptoKey = strings.TrimSpace(*envCfg.CryptoKey)
 	}
 
+	// Set gRPC address
+	if envCfg.GRPCAddress != nil {
+		flagCfg.GRPCAddress = strings.TrimSpace(*envCfg.GRPCAddress)
+	}
+
 	return flagCfg
 }
 
@@ -129,6 +137,7 @@ func createAgentFlagConfig(args []string) (cfg *AgentConfig, explicit map[string
 	key := fs.String(keyFlag, defaultKey, "Encrypting key")
 	rateLimit := fs.Int(rateLimitFlag, defaultRateLimit, "Number of concurrent requests")
 	cryptoKey := fs.String(cryptoKeyFlag, "", "Path to the PEM file with the server public key to encrypt metrics")
+	grpcAddress := fs.String(grpcAddressFlag, "", "Server gRPC address; if set, metrics are sent over gRPC instead of HTTP")
 	configPathFlag := fs.String(configFlagShort, "", "Path to the JSON configuration file")
 	fs.StringVar(configPathFlag, configFlagLong, "", "Path to the JSON configuration file")
 
@@ -151,6 +160,7 @@ func createAgentFlagConfig(args []string) (cfg *AgentConfig, explicit map[string
 		Key:            *key,
 		RateLimit:      *rateLimit,
 		CryptoKey:      strings.TrimSpace(*cryptoKey),
+		GRPCAddress:    strings.TrimSpace(*grpcAddress),
 	}, explicit, strings.TrimSpace(*configPathFlag), nil
 }
 

@@ -7,10 +7,13 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"math/rand"
+	"net"
+	"net/http"
 	"runtime"
 	"sync"
 	"time"
@@ -20,23 +23,34 @@ import (
 	"github.com/paveltovchigrechko/metrics-service/internal/encryption"
 	"github.com/paveltovchigrechko/metrics-service/internal/hashing"
 	"github.com/paveltovchigrechko/metrics-service/internal/model"
+	pb "github.com/paveltovchigrechko/metrics-service/internal/proto"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/mem"
+	"google.golang.org/grpc"
 )
 
 const (
 	textPlain       = "text/plain"
 	applicationJSON = "application/json"
 	gzipEncoding    = "gzip"
+	realIPHeader    = "X-Real-IP"
 	reqTimeout      = 5 * time.Second
 )
+
+var errNoHostIP = errors.New("no non-loopback host address found")
 
 type Agent struct {
 	m         *runtime.MemStats
 	client    *resty.Client
 	cfg       *config.AgentConfig
 	publicKey *rsa.PublicKey // nil when encryption is disabled
-	mu        sync.Mutex
+
+	// gRPC transport, set only if cfg.GRPCAddress is not empty.
+	grpcConn    *grpc.ClientConn
+	grpcClient  pb.MetricsClient
+	grpcTimeout time.Duration
+
+	mu sync.Mutex
 
 	// Runtime metrics
 	Alloc         uint64
@@ -78,6 +92,8 @@ type Agent struct {
 
 // NewAgent creates an agent for cfg. If cfg.CryptoKey is set, it loads the
 // public key from that file and encrypts every request sent to the server.
+// If cfg.GRPCAddress is set, the agent sends metrics over gRPC instead of HTTP;
+// then call Close after Run returns.
 func NewAgent(cfg *config.AgentConfig) (*Agent, error) {
 	var publicKey *rsa.PublicKey
 	if cfg.CryptoKey != "" {
@@ -90,6 +106,19 @@ func NewAgent(cfg *config.AgentConfig) (*Agent, error) {
 
 	m := new(runtime.MemStats)
 
+	var (
+		grpcConn   *grpc.ClientConn
+		grpcClient pb.MetricsClient
+	)
+	if cfg.GRPCAddress != "" {
+		var err error
+		grpcConn, err = newGRPCClient(cfg)
+		if err != nil {
+			return nil, err
+		}
+		grpcClient = pb.NewMetricsClient(grpcConn)
+	}
+
 	c := resty.New().
 		SetTimeout(reqTimeout).
 		SetRetryCount(3).
@@ -99,16 +128,25 @@ func NewAgent(cfg *config.AgentConfig) (*Agent, error) {
 			return err != nil
 		})
 
-	return &Agent{
+	a := &Agent{
 		m:           m,
 		client:      c,
 		cfg:         cfg,
 		publicKey:   publicKey,
+		grpcConn:    grpcConn,
+		grpcClient:  grpcClient,
+		grpcTimeout: grpcCallTimeout,
 		PollCount:   0,
 		RandomValue: calcNewRandomValue(),
-	}, nil
+	}
+	// The X-Real-IP header is set before every attempt of a request.
+	c.SetPreRequestHook(a.setRealIPHeader)
+
+	return a, nil
 }
 
+// Run collects and reports metrics until ctx is cancelled. A batch that is
+// already queued or being sent is still delivered before Run returns.
 func (a *Agent) Run(ctx context.Context) {
 	metricsChan := make(chan []model.Metrics, a.cfg.RateLimit)
 
@@ -119,7 +157,7 @@ func (a *Agent) Run(ctx context.Context) {
 		go func() {
 			defer wg.Done()
 			for metrics := range metricsChan {
-				if err := a.sendMetricsJSON(metrics, true); err != nil {
+				if err := a.send(metrics); err != nil {
 					log.Printf("failed to send metrics: %v", err)
 				}
 			}
@@ -485,6 +523,82 @@ func (a *Agent) buildMetrics() []model.Metrics {
 	}
 
 	return result
+}
+
+// hostIPProbeTimeout limits the TCP connection hostIP opens to the server.
+const hostIPProbeTimeout = 2 * time.Second
+
+// hostIP returns the address of this host that the server sees: the local
+// address of a TCP connection to the server.
+//
+// The connection is opened with the same dialer settings and the same name
+// resolution as the real request, so it takes the same route and the same
+// address family. A name like "localhost" resolves to both 127.0.0.1 and
+// ::1: when the server listens on ::1 only, the probe falls back to ::1 as the
+// request does, and the address is ::1. Asking the routing table with a UDP
+// "connection" does not work here, because it picks the first family without
+// trying the server.
+//
+// If the server cannot be reached right now, no connection can be observed.
+// hostIP then falls back to the address of the route to the server, or to the
+// first non-loopback interface address. The request fails in that case
+// anyway, and its retries ask again (see setRealIPHeader).
+func (a *Agent) hostIP() (string, error) {
+	target := a.targetAddr()
+
+	if ip, ok := connectionIP(target); ok {
+		return ip, nil
+	}
+
+	for _, network := range []string{"udp4", "udp"} {
+		conn, err := net.Dial(network, target)
+		if err != nil {
+			continue
+		}
+		addr, ok := conn.LocalAddr().(*net.UDPAddr)
+		conn.Close()
+		if ok {
+			return addr.IP.String(), nil
+		}
+	}
+
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "", fmt.Errorf("find host address: %w", err)
+	}
+	for _, addr := range addrs {
+		if ipNet, ok := addr.(*net.IPNet); ok && !ipNet.IP.IsLoopback() {
+			return ipNet.IP.String(), nil
+		}
+	}
+
+	return "", errNoHostIP
+}
+
+func connectionIP(addr string) (string, bool) {
+	dialer := net.Dialer{Timeout: hostIPProbeTimeout}
+	conn, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		return "", false
+	}
+	defer conn.Close()
+
+	tcpAddr, ok := conn.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		return "", false
+	}
+
+	return tcpAddr.IP.String(), true
+}
+
+func (a *Agent) setRealIPHeader(_ *resty.Client, r *http.Request) error {
+	ip, err := a.hostIP()
+	if err != nil {
+		return err
+	}
+	r.Header.Set(realIPHeader, ip)
+
+	return nil
 }
 
 func (a *Agent) sendMetricsURL(metrics []*model.Metrics) error {
